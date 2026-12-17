@@ -72,7 +72,7 @@ struct SystemAuditReport {
 
 struct AuditParams {
     bool no_probes = false;
-    bool try_ring0 = false;
+    bool try_ring0 = true;
     bool keep_driver = false;
     std::optional<std::string> cfg_file;
     std::optional<std::string> cfg_dir;

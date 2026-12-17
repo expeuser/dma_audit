@@ -16,9 +16,7 @@ void print_help() {
         "  dma_audit --scan                  Консольный отчёт по найденным проблемам\n"
         "  dma_audit --all                   Консольный отчёт по всем PCIe устройствам\n"
         "  dma_audit --device <BDF|VID:DID>  Разбор одного устройства (напр. 01:00.0 или 10EE:0666)\n"
-        "  dma_audit --ring0                 Загрузить встроенный Ring-0 драйвер (ECAM scan, __rdtsc, BAR0 MMIO)\n"
-        "  dma_audit --keep-driver           Не выгружать Ring-0 драйвер после завершения\n"
-        "  dma_audit --extract-driver <path> Извлечь встроенный dma_audit_drv.sys на диск\n"
+        "  dma_audit --no-ring0              Отключить автозагрузку встроенного Ring-0 драйвера\n"
         "  dma_audit --no-probes             Отключить активные IOCTL/WHEA опросы устройств\n"
         "  dma_audit --cfg <file>            Аудит 256B/4KB дампа (raw .bin / lspci -xxxx / hex)\n"
         "  dma_audit --cfg-dir <dir>         Автопривязка дампов <BDF>.bin/.txt к живым PCIe-устройствам\n"
@@ -42,6 +40,7 @@ int main(int argc, char* argv[]) {
         else if (a == "--watch" || a == "-w") opts.watch = true;
         else if (a == "--no-probes") opts.no_probes = true;
         else if (a == "--ring0" || a == "-r0") opts.try_ring0 = true;
+        else if (a == "--no-ring0") opts.try_ring0 = false;
         else if (a == "--keep-driver") opts.keep_driver = true;
         else if (a == "--help" || a == "-h" || a == "/?") opts.help = true;
         else if ((a == "--device" || a == "-d") && i + 1 < argc) { opts.cli_scan = true; opts.target_device = argv[++i]; }

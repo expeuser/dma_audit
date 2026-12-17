@@ -678,9 +678,9 @@ SystemAuditReport run_full_audit(const AuditParams& params) {
         rep.host_telemetry = collect_host_active_telemetry();
     }
 
-    // Ring-0 session: attach if already running, or load embedded if --ring0 (or TestSigning=ON + Admin)
+    // Ring-0 session: always try attached or embedded driver by default when try_ring0 is enabled
     KernelProbeSession kprobe;
-    bool should_try_load = params.try_ring0 || (rep.posture.is_elevated && rep.posture.test_signing);
+    bool should_try_load = params.try_ring0 && rep.posture.is_elevated;
     kprobe.open_or_load(should_try_load, params.keep_driver);
     rep.ring0_status = kprobe.status();
 

@@ -11,7 +11,7 @@ struct CliOptions {
     bool no_color = false;
     bool watch = false;
     bool no_probes = false;
-    bool try_ring0 = false;
+    bool try_ring0 = true;
     bool keep_driver = false;
     bool help = false;
     std::string target_device;

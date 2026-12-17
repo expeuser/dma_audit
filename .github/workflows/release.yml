@@ -23,19 +23,8 @@ jobs:
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure
 
-      - name: Package
-        shell: pwsh
-        run: |
-          $tag = $env:GITHUB_REF_NAME
-          $stage = "stage"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "build\Release\dma_audit.exe" "$stage\dma_audit.exe"
-          Copy-Item "README.md" "$stage\README.md"
-          Copy-Item "LICENSE" "$stage\LICENSE"
-          Compress-Archive -Path "$stage\*" -DestinationPath "dma_audit-$tag-win64.zip" -Force
-
       - name: Publish Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$env:GITHUB_REF_NAME" "dma_audit-$env:GITHUB_REF_NAME-win64.zip" "build\Release\dma_audit.exe" --title "dma_audit $env:GITHUB_REF_NAME" --generate-notes
+          gh release create "$env:GITHUB_REF_NAME" "build\Release\dma_audit.exe" --title "dma_audit $env:GITHUB_REF_NAME" --generate-notes
