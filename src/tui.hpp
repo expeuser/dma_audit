@@ -10,6 +10,9 @@ struct CliOptions {
     bool show_all = false;
     bool no_color = false;
     bool watch = false;
+    bool no_probes = false;
+    bool try_ring0 = false;
+    bool keep_driver = false;
     bool help = false;
     std::string target_device;
     std::string cfg_path;
@@ -17,6 +20,7 @@ struct CliOptions {
     std::string diff_donor;
     std::string diff_card;
     std::string json_out;
+    std::string extract_driver_path;
 };
 
 void init_console(bool enable_vt);

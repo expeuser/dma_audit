@@ -5,6 +5,7 @@
 #include <cfgmgr32.h>
 #include <devpkey.h>
 #include <pciprop.h>
+#include <usbiodef.h>
 #include <wintrust.h>
 #include <softpub.h>
 #include <mscat.h>

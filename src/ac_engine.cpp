@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
+#include <set>
 #include <unordered_map>
 
 namespace dma {
@@ -61,6 +62,15 @@ std::optional<std::string> find_cfg_for_bdf(const std::string& dir_path, const s
         }
     }
     return std::nullopt;
+}
+
+const McfgAllocation* find_mcfg_for_bus(const SystemPosture& sp, uint32_t bus) {
+    for (const auto& m : sp.mcfg_entries) {
+        if (m.segment_group == 0 && bus >= m.start_bus && bus <= m.end_bus) {
+            return &m;
+        }
+    }
+    return nullptr;
 }
 
 void audit_global_posture(const SystemPosture& sp, const UsbScanResult& usb,
@@ -153,7 +163,8 @@ void audit_global_posture(const SystemPosture& sp, const UsbScanResult& usb,
 
 void audit_single_device(AuditedDevice& ad,
                          const SystemPosture& sp,
-                         const std::unordered_map<uint64_t, std::vector<std::string>>& dsn_owners) {
+                         const std::unordered_map<uint64_t, std::vector<std::string>>& dsn_owners,
+                         uint32_t bus_median_rdtsc) {
     const auto& d = ad.dev;
     auto add = [&](Severity sev, const char* code, const char* cat,
                    const std::string& title, const std::string& ev,
@@ -236,7 +247,7 @@ void audit_single_device(AuditedDevice& ad,
         }
     }
 
-    // 6. PnP Problem Code & Driver Failures
+    // 6. PnP Problem Code
     if (d.has_problem && d.problem_code != 0) {
         Severity psev = Severity::High;
         if (d.problem_code == 10 || d.problem_code == 28 || d.problem_code == 43 || d.problem_code == 52) {
@@ -270,7 +281,6 @@ void audit_single_device(AuditedDevice& ad,
             ad.is_suspected_dma = true;
         }
 
-        // INF MatchingDeviceId check (did user force-install an INF from a different VEN/DEV?)
         if (!d.matching_device_id.empty()) {
             std::string m_u = to_upper_ascii(d.matching_device_id);
             if (m_u.rfind("PCI\\VEN_", 0) == 0) {
@@ -285,7 +295,6 @@ void audit_single_device(AuditedDevice& ad,
             }
         }
 
-        // Driver .sys signature check
         if (d.driver_sig_status == DriverSigStatus::UntrustedOrTestSigned ||
             d.driver_sig_status == DriverSigStatus::UnsignedOrInvalid) {
             add(Severity::High, "DRV-SIG", "Driver/Sig",
@@ -380,7 +389,7 @@ void audit_single_device(AuditedDevice& ad,
         }
     }
 
-    // 10. BAR & Resource Checks + BarTypes cross-check
+    // 10. BAR & Resource Checks
     if (!ad.is_bridge && !is_rciep_or_integrated_amd_intel(d)) {
         size_t mem_bars = 0, io_bars = 0;
         uint64_t bar0_size = 0;
@@ -488,13 +497,13 @@ void audit_single_device(AuditedDevice& ad,
         }
     }
 
-    // 12. Power Management & L1SS
+    // 12. Power Management
     if (!ad.is_bridge && !is_rciep_or_integrated_amd_intel(d) && d.has_power_data) {
         if ((d.pd_capabilities & 0x08) == 0) {
             add(Severity::Medium, "PWR-001", "Power/ASPM",
                 "Устройство не декларирует поддержку D3 (PDCAP_D3_SUPPORTED=0)",
                 "PD_Capabilities=0x" + hex32(d.pd_capabilities) + " Cur=" + device_power_state_str(d.pd_most_recent_state),
-                "По стандарту PCIe Power Management (PM Cap) все endpoints обязаны поддерживать D0 и D3hot",
+                "По стандарту PCIe Power Management все endpoints обязаны поддерживать D0 и D3hot",
                 "Проверь Power Management Capability (0x01) и поддержку D3hot");
         }
     }
@@ -532,30 +541,96 @@ void audit_single_device(AuditedDevice& ad,
         }
     }
 
-    // 14. Timestamp correlation (FirstInstallDate vs OS InstallDate)
+    // 14. Active User-Mode Probe Anomalies (Layer A)
+    if (ad.active_probe.probed && !ad.active_probe.passed) {
+        std::string pcode = "PROBE-" + to_upper_ascii(ad.active_probe.probe_kind);
+        for (const auto& anom : ad.active_probe.anomalies) {
+            add(Severity::Critical, pcode.c_str(), "ActiveProbe",
+                "Провал активного опроса устройства (" + ad.active_probe.probe_kind + ")",
+                ad.active_probe.summary + " — " + anom,
+                "Устройство выглядит рабочим в PnP, но реальный контроллер/драйвер не отвечает на активные IOCTL-запросы (сильный маркер эмуляции)",
+                "Реализуй ответы BAR-регистров, которые требует штатный драйвер для прохождения инициализации");
+        }
+        ad.is_suspected_dma = true;
+    }
+
+    // 15. WHEA-Logger Event ID 17 hardware bus errors
+    if (!ad.whea_errors.empty()) {
+        Severity wsev = ad.whea_errors.size() >= 3 ? Severity::Critical : Severity::High;
+        add(wsev, "WHEA-17", "Hardware/TLP",
+            "В журнале ядра зафиксированы ошибки шины PCIe (WHEA Event ID 17): " + std::to_string(ad.whea_errors.size()),
+            ad.whea_errors[0].raw_summary + " (" + ad.whea_errors[0].timestamp + ")",
+            "Ядро фиксирует Bad TLP / Replay Timeout / Unsupported Request от этой карты — классический признак нестабильной DMA-прошивки или райзера",
+            "Проверь тайминги PCIe IP, completion-ответы и физический контакт слота");
+    }
+
+    // 16. Ring-0 Hardware Probes (Layer B)
+    if (ad.ring0_cfg_timing.has_value() && bus_median_rdtsc > 0) {
+        const auto& rt = *ad.ring0_cfg_timing;
+        if (rt.p50_cycles > bus_median_rdtsc * 4 ||
+            (rt.std_p50_cycles > 0 && rt.ext_p50_cycles > rt.std_p50_cycles * 3) ||
+            rt.outlier_count > 24) {
+            add(Severity::High, "RING0-LAT", "Ring0/Timing",
+                "Аномальная задержка чтения Config Space (__rdtsc)",
+                "p50=" + std::to_string(rt.p50_cycles) + "c (bus_med=" + std::to_string(bus_median_rdtsc) +
+                    "c) std=" + std::to_string(rt.std_p50_cycles) + " ext=" + std::to_string(rt.ext_p50_cycles) +
+                    " outliers=" + std::to_string(rt.outlier_count),
+                "Софтовая/USB-обработка Extended Config Space в FPGA даёт всплески __rdtsc относительно нативного кремния",
+                "Перенеси обработку 0x000..0xFFF целиком в BRAM/аппаратный TLP responder внутри FPGA");
+        }
+    }
+    if (ad.ring0_bar0_peek.has_value() && ad.ring0_bar0_peek->ok) {
+        const auto& bp = *ad.ring0_bar0_peek;
+        if (bp.all_ff) {
+            add(Severity::Critical, "RING0-BARFF", "Ring0/BAR",
+                "Живой BAR0 вернул 0xFF на всех байтах (Completion Timeout / UR)",
+                "BAR0[0..64]=0xFF..FF, p50=" + std::to_string(bp.p50_cycles) + " cycles",
+                "Устройство не отвечает на прямые MMIO-чтения ядра (Unsupported Request / мёртвая логика BAR)",
+                "Проверь маршрутизацию TLP Memory Read -> BAR0 в gateware");
+            ad.is_suspected_dma = true;
+        } else if (bp.all_zero && !is_rciep_or_integrated_amd_intel(d) && !ad.is_bridge) {
+            add(Severity::Medium, "RING0-BAR00", "Ring0/BAR",
+                "Первые 64 байта живого BAR0 полностью нулевые",
+                "BAR0[0..64]=0x00..00, p50=" + std::to_string(bp.p50_cycles) + " cycles",
+                "На реальных контроллерах (NVMe CAP, xHCI CAPLENGTH, NIC MAC/CTRL) первые 64B BAR0 содержат ненулевые регистры",
+                "Заполни read-only регистры возможностей в BAR0 под донора");
+        }
+    }
+    if (ad.has_ring0_dev_sta && (ad.ring0_dev_sta & 0x000F) != 0) {
+        add(Severity::High, "RING0-DEVSTA", "Ring0/PCIe",
+            "В PCIe Device Status (DevSta) активны флаги ошибок шины",
+            "DevSta=0x" + hex16(ad.ring0_dev_sta) +
+                ((ad.ring0_dev_sta & 0x8) ? " [URD]" : "") +
+                ((ad.ring0_dev_sta & 0x4) ? " [FED]" : "") +
+                ((ad.ring0_dev_sta & 0x2) ? " [NFED]" : "") +
+                ((ad.ring0_dev_sta & 0x1) ? " [CED]" : ""),
+            "Устройство ловило Unsupported Request / Fatal / Correctable ошибки на шине",
+            "Проверь обработчик Configuration/Memory запросов и AER");
+    }
+
+    // 17. Timestamp correlation
     if (!ad.is_bridge && !is_rciep_or_integrated_amd_intel(d) && sp.os_install_unix > 0 && d.first_install_unix > 0) {
         if (d.first_install_unix > sp.os_install_unix + 86400ULL) {
-            // Only elevate to Medium if device is in an external/overused donor pool or already has anomalies
             bool extra = (overused != nullptr || !ad.findings.empty());
             if (extra) {
                 add(Severity::Low, "TIME-001", "PnP/Timeline",
                     "Устройство впервые установлено позже установки Windows (> 24 ч)",
                     "FirstInstall=" + d.first_install_str + " vs OSInstall=" + sp.os_install_str,
                     "Если плата маскируется под встроенный в матплату контроллер, свежий FirstInstallDate выдаёт недавнюю установку в слот",
-                    "Учитывай дату установки при выборе донора (дискретные слотовые платы выглядят естественнее встроенных)");
+                    "Учитывай дату установки при выборе донора");
             }
         }
     }
 
-    // 15. Merge matched --cfg-dir Config Space findings if available
+    // 18. Merge Config Space findings (from --cfg-dir OR live Ring-0 4KB ECAM read)
     if (ad.matched_cfg.has_value() && ad.matched_cfg->loaded) {
         const auto& mc = *ad.matched_cfg;
         if (mc.vendor_id != d.vendor_id || mc.device_id != d.device_id) {
             add(Severity::High, "CFG-BDFMM", "ConfigSpace",
-                "Дамп Config Space не совпадает с живым VID:DID на этом BDF",
+                "Config Space не совпадает с живым VID:DID на этом BDF",
                 "Live=" + hex16(d.vendor_id) + ":" + hex16(d.device_id) +
-                    " Dump=" + hex16(mc.vendor_id) + ":" + hex16(mc.device_id),
-                "Переданный дамп снят с другого устройства или прошивка изменилась после перезагрузки",
+                    " Cfg=" + hex16(mc.vendor_id) + ":" + hex16(mc.device_id),
+                "Дамп не соответствует живому устройству на BDF",
                 "Пересними дамп для актуального BDF");
         }
         for (const auto& cf : mc.findings) {
@@ -563,7 +638,6 @@ void audit_single_device(AuditedDevice& ad,
         }
     }
 
-    // Compute Score & Verdict
     int score = 0;
     for (const auto& f : ad.findings) {
         score += severity_weight(f.severity);
@@ -600,15 +674,80 @@ SystemAuditReport run_full_audit(const AuditParams& params) {
 
     audit_global_posture(rep.posture, rep.usb, rep.ghost_devices, rep.global_findings);
 
+    if (!params.no_probes) {
+        rep.host_telemetry = collect_host_active_telemetry();
+    }
+
+    // Ring-0 session: attach if already running, or load embedded if --ring0 (or TestSigning=ON + Admin)
+    KernelProbeSession kprobe;
+    bool should_try_load = params.try_ring0 || (rep.posture.is_elevated && rep.posture.test_signing);
+    kprobe.open_or_load(should_try_load, params.keep_driver);
+    rep.ring0_status = kprobe.status();
+
     std::unordered_map<std::string, const PciDeviceInfo*> by_id;
     std::unordered_map<uint64_t, std::vector<std::string>> dsn_owners;
+    std::set<std::string> pnp_bdfs;
     for (const auto& d : inv.present_devices) {
         by_id[to_upper_ascii(d.instance_id)] = &d;
+        pnp_bdfs.insert(d.bdf_str);
         if (d.serial_number.has_value() && *d.serial_number != 0) {
             dsn_owners[*d.serial_number].push_back(d.bdf_str);
         }
     }
 
+    // Ring-0 global checks: ECAM brute-scan vs PnP + hardware IOMMU MMIO check
+    if (kprobe.is_open()) {
+        for (const auto& m : rep.posture.mcfg_entries) {
+            auto ecam_devs = kprobe.scan_ecam(m.segment_group, m.base_address, m.start_bus, m.end_bus);
+            for (const auto& ed : ecam_devs) {
+                std::string ebdf = hex8(ed.bus) + ":" + hex8(ed.device) + "." + std::to_string(ed.function);
+                if (m.segment_group == 0 && pnp_bdfs.find(ebdf) == pnp_bdfs.end()) {
+                    rep.ecam_hidden_devices.push_back(ed);
+                    rep.global_findings.push_back({
+                        Severity::Critical, "RING0-HIDDEN", "Ring0/ECAM",
+                        "Скрытое PCIe-устройство в ECAM (отсутствует в Windows PnP): " + ebdf,
+                        "BDF=" + ebdf + " VID:DID=" + hex16(ed.vendor_id) + ":" + hex16(ed.device_id) +
+                            " CC=" + hex8(ed.base_class) + ":" + hex8(ed.sub_class),
+                        "Устройство отвечает на физическом ECAM-адресе, но скрыто от SetupAPI/Device Manager",
+                        "Проверь BDF — явный маркер скрытого/отключённого от PnP DMA-устройства"
+                    });
+                }
+            }
+        }
+
+        if (rep.posture.dmar.present && !rep.posture.dmar.drhds.empty()) {
+            auto ihw = kprobe.read_iommu_mmio(rep.posture.dmar.drhds[0].register_base, true);
+            if (ihw.ok) {
+                rep.ring0_iommu_hw = ihw;
+                if (!ihw.hw_enabled) {
+                    rep.global_findings.push_back({
+                        Severity::High, "RING0-IOMMU-OFF", "Ring0/IOMMU",
+                        "Таблица DMAR есть, но аппаратный биты VT-d Translation Enable (GSTS.TES) = 0",
+                        "DRHD_GSTS=0x" + hex32(ihw.status_reg),
+                        "Аппаратная трансляция DMA выключена на уровне кремния",
+                        "Включи VT-d и DMA Protection в BIOS/ОС"
+                    });
+                }
+            }
+        } else if (rep.posture.ivrs.present && !rep.posture.ivrs.ivhds.empty()) {
+            auto ihw = kprobe.read_iommu_mmio(rep.posture.ivrs.ivhds[0].iommu_base, false);
+            if (ihw.ok) {
+                rep.ring0_iommu_hw = ihw;
+                if (!ihw.hw_enabled) {
+                    rep.global_findings.push_back({
+                        Severity::High, "RING0-IOMMU-OFF", "Ring0/IOMMU",
+                        "Таблица IVRS есть, но аппаратный бит AMD-Vi IommuEn = 0",
+                        "IVHD_CTRL=0x" + hex32(ihw.status_reg),
+                        "Аппаратная трансляция DMA выключена в контроллере IOMMU",
+                        "Проверь настройки IOMMU в BIOS"
+                    });
+                }
+            }
+        }
+    }
+
+    // Build devices & run active probes + Ring-0 timed reads
+    std::vector<uint32_t> bus_p50s;
     for (auto& d : inv.present_devices) {
         AuditedDevice ad;
         ad.dev = d;
@@ -623,14 +762,72 @@ SystemAuditReport run_full_audit(const AuditParams& params) {
             ad.parent_acs_support = pit->second->acs_support;
         }
 
+        if (!params.no_probes) {
+            if (!ad.is_bridge && !d.has_problem) {
+                ad.active_probe = probe_pci_device_actively(d);
+            }
+            for (const auto& we : rep.host_telemetry.whea_errors) {
+                bool bdf_match = (we.has_bdf && d.bus && d.device && d.function &&
+                                  we.bus == *d.bus && we.device == *d.device && we.function == *d.function);
+                bool id_match = (!we.has_bdf && we.vendor_id == d.vendor_id && we.device_id == d.device_id);
+                if (bdf_match || id_match) {
+                    ad.whea_errors.push_back(we);
+                }
+            }
+        }
+
         if (params.cfg_dir.has_value()) {
             if (auto cfg_p = find_cfg_for_bdf(*params.cfg_dir, d.bdf_str)) {
                 ad.matched_cfg = parse_and_audit_cfg_file(*cfg_p);
             }
         }
 
-        audit_single_device(ad, rep.posture, dsn_owners);
+        if (kprobe.is_open() && d.bus && d.device && d.function) {
+            if (const auto* m = find_mcfg_for_bus(rep.posture, *d.bus)) {
+                auto cr = kprobe.read_cfg_timed(m->base_address, m->start_bus,
+                                                static_cast<uint8_t>(*d.bus),
+                                                static_cast<uint8_t>(*d.device),
+                                                static_cast<uint8_t>(*d.function));
+                if (cr.ok) {
+                    ad.ring0_cfg_timing = cr.timing;
+                    if (!ad.is_bridge && cr.timing.p50_cycles > 0) bus_p50s.push_back(cr.timing.p50_cycles);
+
+                    auto parsed = parse_and_audit_cfg_bytes(cr.raw_4k, "Ring0 ECAM " + d.bdf_str, "ring0-ecam");
+                    // Extract PCIe Cap DevSta (offset +0x0A inside 0x10 cap)
+                    for (const auto& sc : parsed.std_caps) {
+                        if (sc.id == 0x10 && sc.offset + 0x0C <= cr.raw_4k.size()) {
+                            ad.ring0_dev_sta = static_cast<uint16_t>(cr.raw_4k[sc.offset + 0x0A]) |
+                                               (static_cast<uint16_t>(cr.raw_4k[sc.offset + 0x0B]) << 8);
+                            ad.has_ring0_dev_sta = true;
+                            break;
+                        }
+                    }
+                    if (!ad.matched_cfg.has_value()) {
+                        ad.matched_cfg = std::move(parsed);
+                    }
+                }
+            }
+            if (!ad.is_bridge) {
+                for (const auto& b : d.bars) {
+                    if (!b.is_io && !b.is_bridge_window && b.base != 0 && b.size >= 64) {
+                        ad.ring0_bar0_peek = kprobe.peek_bar_timed(b.base, 64);
+                        break;
+                    }
+                }
+            }
+        }
+
         rep.devices.push_back(std::move(ad));
+    }
+
+    uint32_t bus_median_rdtsc = 0;
+    if (!bus_p50s.empty()) {
+        std::sort(bus_p50s.begin(), bus_p50s.end());
+        bus_median_rdtsc = bus_p50s[bus_p50s.size() / 2];
+    }
+
+    for (auto& ad : rep.devices) {
+        audit_single_device(ad, rep.posture, dsn_owners, bus_median_rdtsc);
     }
 
     std::sort(rep.devices.begin(), rep.devices.end(), [](const AuditedDevice& a, const AuditedDevice& b) {

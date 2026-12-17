@@ -1,6 +1,8 @@
 #include "cfg_parser.hpp"
 #include "known_ids.hpp"
 #include "ac_engine.hpp"
+#include "active_probes.hpp"
+#include "kernel_probe.hpp"
 
 #include <cassert>
 #include <cstdint>
@@ -154,6 +156,25 @@ void test_known_ids_and_loops() {
     assert(has_code(rw_res, "BIN-EXTPTR"));
 }
 
+void test_whea_and_rdtsc_analysis() {
+    std::vector<std::string> xmls = {
+        "<Event><System><TimeCreated SystemTime='2026-12-17T10:00:00Z'/></System>"
+        "<EventData><Data Name='VendorID'>0x10EC</Data><Data Name='DeviceID'>0x8125</Data>"
+        "<Data Name='Bus'>4</Data><Data Name='Device'>0</Data><Data Name='Function'>0</Data>"
+        "<Data Name='PrimaryDeviceName'>PCI\\VEN_10EC</Data></EventData></Event>"
+    };
+    auto w = parse_whea17_events_from_xmls(xmls);
+    assert(w.size() == 1);
+    assert(w[0].vendor_id == 0x10EC && w[0].device_id == 0x8125);
+    assert(w[0].has_bdf && w[0].bus == 4 && w[0].device == 0 && w[0].function == 0);
+
+    std::vector<uint32_t> cycles(1024, 900);
+    for (size_t i = 64; i < 128; ++i) cycles[i] = 9500; // ext config spike
+    auto prof = analyze_rdtsc_profile(cycles.data(), cycles.size());
+    assert(prof.p50_cycles == 900);
+    assert(prof.outlier_count == 64);
+}
+
 void test_live_audit_smoke() {
     AuditParams ap;
     auto rep = run_full_audit(ap);
@@ -167,6 +188,7 @@ int main() {
     test_clean_donor_and_lspci_parser();
     test_broken_card_and_diff();
     test_known_ids_and_loops();
+    test_whea_and_rdtsc_analysis();
     test_live_audit_smoke();
     std::cout << "All dma_audit unit tests passed.\n";
     return 0;

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(dma_audit LANGUAGES CXX)
+project(dma_audit LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -11,6 +11,8 @@ add_library(dma_core STATIC
     src/usb_collector.cpp
     src/cfg_parser.cpp
     src/known_ids.cpp
+    src/active_probes.cpp
+    src/kernel_probe.cpp
     src/ac_engine.cpp
 )
 
@@ -31,13 +33,31 @@ target_link_libraries(dma_core PUBLIC
     advapi32
     ntdll
     wintrust
+    iphlpapi
+    ws2_32
+    wlanapi
+    dxgi
+    wevtapi
 )
 
-add_executable(dma_audit
+set(EMBED_SYS_ARG "${CMAKE_BINARY_DIR}/dma_audit_drv.sys")
+set(EXE_SOURCES
     src/main.cpp
     src/tui.cpp
 )
+if(EXISTS "${EMBED_SYS_ARG}")
+    message(STATUS "Embedding Ring-0 driver: ${EMBED_SYS_ARG}")
+    list(APPEND EXE_SOURCES src/driver_res.rc)
+endif()
+
+add_executable(dma_audit ${EXE_SOURCES})
 target_link_libraries(dma_audit PRIVATE dma_core)
+
+if(EXISTS "${EMBED_SYS_ARG}")
+    set_source_files_properties(src/driver_res.rc PROPERTIES
+        COMPILE_DEFINITIONS "EMBEDDED_SYS_PATH=\"${EMBED_SYS_ARG}\""
+    )
+endif()
 
 enable_testing()
 add_executable(dma_audit_tests

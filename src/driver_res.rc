@@ -1,0 +1,5 @@
+#include "driver_res_ids.h"
+
+#ifdef EMBEDDED_SYS_PATH
+IDR_DMA_AUDIT_SYS RCDATA EMBEDDED_SYS_PATH
+#endif

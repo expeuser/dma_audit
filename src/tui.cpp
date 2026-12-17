@@ -106,6 +106,9 @@ void get_console_size(int& cols, int& rows) {
 
 AuditParams to_audit_params(const CliOptions& opts) {
     AuditParams ap;
+    ap.no_probes = opts.no_probes;
+    ap.try_ring0 = opts.try_ring0;
+    ap.keep_driver = opts.keep_driver;
     if (!opts.cfg_path.empty()) ap.cfg_file = opts.cfg_path;
     if (!opts.cfg_dir.empty())  ap.cfg_dir = opts.cfg_dir;
     if (!opts.diff_donor.empty()) ap.diff_donor = opts.diff_donor;
@@ -194,13 +197,35 @@ void append_device_detail_lines(const AuditedDevice& ad, const Palette& p, int w
                          "  D3=" + (d.has_power_data ? (device_power_state_str(d.pd_most_recent_state) + "(0x" + hex8(static_cast<uint8_t>(d.pd_capabilities)) + ")") : "-");
     lines.push_back(std::string(p.dim()) + "Caps: " + p.reset() + fit_utf8(caps_s, w - 7));
 
-    if (d.bar_types_raw.has_value() || d.aer_uncorr_mask.has_value() || !ad.parent_bdf.empty()) {
+    if (!ad.parent_bdf.empty() || d.bar_types_raw.has_value() || d.aer_uncorr_mask.has_value()) {
         std::string extra = "";
         if (!ad.parent_bdf.empty()) extra += "Parent=" + ad.parent_bdf + "  ";
         if (d.bar_types_raw.has_value()) extra += "BarTypes=[" + decode_bar_types(*d.bar_types_raw) + "]  ";
         if (d.aer_uncorr_mask.has_value()) extra += "AER_UncMsk=0x" + hex32(*d.aer_uncorr_mask) + " ";
         if (!d.children_instance_ids.empty()) extra += "Children=" + std::to_string(d.children_instance_ids.size());
         lines.push_back(std::string(p.dim()) + "Tree: " + p.reset() + fit_utf8(extra, w - 7));
+    }
+
+    if (ad.active_probe.probed || !ad.whea_errors.empty() || ad.ring0_cfg_timing.has_value()) {
+        std::ostringstream ps;
+        if (ad.active_probe.probed) {
+            ps << (ad.active_probe.passed ? p.ok() : p.crit()) << "[" << ad.active_probe.probe_kind
+               << (ad.active_probe.passed ? " OK" : " FAIL") << " "
+               << std::fixed << std::setprecision(1) << ad.active_probe.latency_ms << "ms] " << p.reset()
+               << ad.active_probe.summary << "  ";
+        }
+        if (!ad.whea_errors.empty()) {
+            ps << p.crit() << "WHEA-17=" << ad.whea_errors.size() << " " << p.reset();
+        }
+        if (ad.ring0_cfg_timing.has_value()) {
+            const auto& rt = *ad.ring0_cfg_timing;
+            ps << p.accent() << "R0_CFG(p50=" << rt.p50_cycles << "c,p99=" << rt.p99_cycles << "c,out=" << rt.outlier_count << ") " << p.reset();
+        }
+        if (ad.ring0_bar0_peek.has_value() && ad.ring0_bar0_peek->ok) {
+            ps << "R0_BAR0(" << ad.ring0_bar0_peek->p50_cycles << "c"
+               << (ad.ring0_bar0_peek->all_ff ? ",FF" : (ad.ring0_bar0_peek->all_zero ? ",ZERO" : ",OK")) << ")";
+        }
+        lines.push_back(std::string(p.dim()) + "Probe:" + p.reset() + " " + ps.str());
     }
 
     if (!d.bars.empty()) {
@@ -456,10 +481,11 @@ void draw_tui_frame(const SystemAuditReport& rep, const Palette& p,
     if (sp.dmar.present) iommu_str = "DMAR(VT-d)";
     else if (sp.ivrs.present) iommu_str = "IVRS(AMD-Vi)";
 
-    std::string top_l = std::string(" DMA-AUDIT v2 // PCIe Firmware Verifier") + (watch_on ? " [WATCH]" : "");
+    std::string top_l = std::string(" DMA-AUDIT v3 // ") +
+                        (rep.ring0_status.available ? "Ring-0 + Active Probes" : "User-Mode Active Probes") +
+                        (watch_on ? " [WATCH]" : "");
     std::string top_r = "CPU:" + sp.cpu_vendor + " | IOMMU:" + iommu_str +
-                        " | SB:" + (sp.secure_boot_enabled.has_value() ? (*sp.secure_boot_enabled ? "ON" : "OFF") : "?") +
-                        " | HVCI:" + (sp.hvci_kmci ? "ON" : "OFF") +
+                        " | WHEA17:" + std::to_string(rep.host_telemetry.whea_errors.size()) +
                         " | CRIT:" + std::to_string(rep.critical_count) +
                         " HIGH:" + std::to_string(rep.high_count) + " ";
 
@@ -781,7 +807,7 @@ void print_cli_report(const SystemAuditReport& rep, const CliOptions& opts) {
     Palette p{!opts.no_color};
     const auto& sp = rep.posture;
 
-    std::cout << p.bold() << p.accent() << "=== DMA-AUDIT v2 // PCIe Firmware Anti-Cheat Verifier ===" << p.reset() << "\n";
+    std::cout << p.bold() << p.accent() << "=== DMA-AUDIT v3 // Active Anti-Cheat & Ring-0 Verifier ===" << p.reset() << "\n";
     std::cout << "OS: " << sp.os_build << " (Install: " << (sp.os_install_str.empty() ? "-" : sp.os_install_str)
               << ") | CPU: " << sp.cpu_vendor << " | FW: " << sp.firmware_type
               << " | Elevated: " << (sp.is_elevated ? "Yes" : "No") << "\n";
@@ -789,8 +815,8 @@ void print_cli_report(const SystemAuditReport& rep, const CliOptions& opts) {
               << " | HVCI=" << (sp.hvci_kmci ? "ON" : "OFF")
               << " | TestSign=" << (sp.test_signing ? "ON" : "OFF")
               << " | IOMMU=" << (sp.dmar.present ? "DMAR(VT-d)" : (sp.ivrs.present ? "IVRS(AMD-Vi)" : "OFF"))
-              << " | MCFG=" << sp.mcfg_entries.size()
-              << " | SMBIOS_Slots=" << sp.smbios_slots.size() << "\n\n";
+              << " | Ring0=" << (rep.ring0_status.available ? "ACTIVE" : rep.ring0_status.message)
+              << " | WHEA17=" << rep.host_telemetry.whea_errors.size() << "\n\n";
 
     if (!rep.global_findings.empty()) {
         std::cout << p.bold() << "--- Global / IOMMU / USB / PnP Findings (" << rep.global_findings.size() << ") ---" << p.reset() << "\n";

@@ -492,8 +492,8 @@ CfgAuditResult parse_and_audit_cfg_bytes(const std::vector<uint8_t>& bytes, cons
         r.findings.push_back({Severity::Medium, "BIN-256ONLY", "Дамп только 256 байт (без 0x100..0xFFF)", std::to_string(bytes.size()) + " B", "Extended Capabilities (DSN, AER, Xilinx VSEC) не проверены", "Сними полный 4096B дамп (lspci -xxxx / pcileech)"});
     }
 
-    if (r.has_pcie_cap && !r.has_dsn && bytes.size() >= 0x100) {
-        r.findings.push_back({Severity::Medium, "BIN-NODSN", "Нет Extended Cap DSN (0x0003)", "ExtCaps=" + std::to_string(r.ext_caps.size()), "Большинство современных PCIe-доноров (NIC/NVMe/Wi-Fi) имеют DSN", "Добавь ExtCap 0x0003 с корректным DSN донора"});
+    if (r.has_pcie_cap && !r.has_dsn && bytes.size() >= 0x100 && r.base_class == 0x02) {
+        r.findings.push_back({Severity::Low, "BIN-NODSN", "Нет Extended Cap DSN (0x0003) на сетевом устройстве", "ExtCaps=" + std::to_string(r.ext_caps.size()), "Большинство современных NIC/Wi-Fi доноров имеют DSN", "Добавь ExtCap 0x0003 с корректным DSN донора"});
     }
 
     return r;

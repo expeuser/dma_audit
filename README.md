@@ -1,107 +1,85 @@
 # dma_audit
 
-User-mode верификатор PCIe-устройств и прошивок DMA-карт под Windows x64 (C++20, без kernel-драйвера и `TestSigning`).
+Активный эмулятор античит-проверок PCIe-устройств и прошивок DMA-карт под Windows x64 (C++20 + опциональный встроенный Ring-0 WDM-драйвер).
 
-Читает живую телеметрию шины из `pci.sys`, `CfgMgr32`, `ACPI` (`MCFG`, `DMAR`, `IVRS`), `SMBIOS Type 9`, проверяет подписи `.sys`-драйверов и историю PnP/USB, а при подаче внешнего дампа (`--cfg`, `--cfg-dir`, `--diff`) разбирает 256B/4KB Configuration Space и сравнивает прошивку карты с эталонным донором.
+Не ограничивается чтением пассивных свойств PnP: отправляет реальные `DeviceIoControl`-запросы контроллерам (`NVMe`, `NDIS`, `WLAN`, `xHCI`, `DXGI`), читает аппаратные TLP-ошибки ядра (`WHEA-Logger Event ID 17`), а при активном Ring-0 драйвере сканирует шину ECAM напрямую, профилирует задержки `__rdtsc()` и читает живой `BAR0` MMIO.
 
 ```text
-  SetupAPI / CfgMgr32 ──┐
-  ACPI (MCFG/DMAR/IVRS) ├──► ac_engine (скоринг 0..100) ──► Консольный TUI (вкладки 1..5)
-  SMBIOS Type 9 / Trust ┤                               ├──► CLI-отчёт (--scan / --all / --device)
-  USB / FTDI / JTAG PnP ┤                               ├──► Live Watch (--watch)
-  256B/4KB Config Dump ─┘                               └──► JSON (--json)
+  Уровень A (User-Mode, без TestSigning):
+    ├─ SetupAPI / CfgMgr32 / SMBIOS Type 9 / ACPI (MCFG, DMAR, IVRS)
+    ├─ NVMe Identify (IOCTL_STORAGE_QUERY_PROPERTY)
+    ├─ Ethernet NDIS (OID_802_3_PERMANENT_ADDRESS, OID_GEN_HARDWARE_STATUS)
+    ├─ Wi-Fi (WlanEnumInterfaces), xHCI (IOCTL_USB_GET_ROOT_HUB_NAME + порты), GPU (DXGI)
+    └─ Kernel EventLog: WHEA-Logger Event ID 17 (Bad TLP / Replay / UR по BDF)
+
+  Уровень B (Ring-0 WDM драйвер dma_audit_drv.sys, встроен в exe как RCDATA):
+    ├─ ECAM Bus 0..255 Brute-Scan vs PnP (поиск скрытых BDF)
+    ├─ Чтение 4096B (0x000..0xFFF) с замером __rdtsc() на каждый dword
+    ├─ Read-Only Peek живого BAR0 MMIO (0xFFFFFFFF / 0x00 / __rdtsc() тайминг)
+    ├─ Проверка PCIe DevSta (URD / FED / NFED / CED)
+    └─ Прямое чтение регистров VT-d GSTS.TES / AMD-Vi Control.IommuEn
 ```
 
-## Граница применимости (честно о User-Mode)
+## Граница применимости (DSE / Ring-0)
 
-Windows не отдаёт user-mode процессам сырые байты `0x000..0xFFF` живого ECAM и не даёт читать MMIO регистры BAR0 напрямую.
-
-- **Без дампов** (`dma_audit`, `--scan`, `--all`, `--watch`) проверяются: VID/DID/Subsys/Rev, Class/ProgIF, ошибки запуска (`Code 10/12/28/43/52`), принудительная подмена INF (`MatchingDeviceId`), подпись `.sys`, `DEVPKEY_PciDevice_SerialNumber` (DSN) и его коллизии, `LinkSpeed`/`LinkWidth`/`MPS`/`MRRS`, соответствие `BarTypes` и выделенных BAR, `MSI`/`MSI-X`, child-узел xHCI (`USB\ROOT_HUB30`), `D3`/`ASPM`/`AER`, `SMBIOS Type 9` слоты, таймстампы PnP, USB/JTAG-мосты и состояние IOMMU.
-- **С дампом** (`--cfg`, `--cfg-dir`, `--diff`) дополнительно проверяются: цепочки Standard (`0x34`) и Extended (`0x100..0xFFF`) Capabilities, выравнивание и циклы `NextPtr`, `MSI-X Table BIR`, `AER` счётчики, скрытые `Xilinx MCAP/JTAG VSEC (0x000B)`, побайтовая и порегистровая разница с донором.
+- **Уровень A** работает из коробки на любой Windows 10/11 x64 без отключения проверки подписей.
+- **Уровень B (`--ring0`)**: `dma_audit_drv.sys` зашит внутрь `dma_audit.exe` (ресурс `RCDATA`), автоматически извлекается во временный файл, регистрируется через SCM (`\\.\DmaAuditProbe`, доступ ограничен `SDDL_DEVOBJ_SYS_ALL_ADM_ALL`) и выгружается после скана.
+- По правилам Windows Driver Signature Enforcement (DSE) загрузка `.sys` драйвера в ядро требует либо тестовой подписи (`bcdedit /set testsigning on` на стенде + доверенный сертификат), либо переподписи вашей EV/WHQL подписью (`--extract-driver`). Если DSE блокирует загрузку (`Error 577`), программа без сбоя остаётся на всех активных пробах Уровня A.
 
 ---
 
-## Что именно и где палится (коды проверок)
+## Коды проверок
 
-| Слой | Коды | Что фиксируется |
+| Слой | Коды | Что проверяется |
 |---|---|---|
-| **Silicon / ID** | `ID-001`..`ID-007` | Открытые FPGA ID (`10EE`, `1172`, `1204`, `0666`, `70xx`); частичный спуф (`SubsysVID == 10EE`); нулевой `Subsys`; ID из переиспользуемого донор-пула; дефолтный Class `00/05/07/FF` или битый `ProgIF` у NVMe/xHCI |
-| **Driver / PnP** | `DRV-001`..`DRV-003`, `DRV-INF`, `DRV-SIG`, `PNP-XHCI` | Ошибка инициализации драйвера в BAR (`Code 10/43`) или отсутствие драйвера (`Code 28`); `WinUSB`/`libusb` на PCIe; несовпадение `MatchingDeviceId` с `VEN` (ручная подмена INF); невалидная/test-подпись `.sys` (`WinVerifyTrust` + `CryptCATAdmin`); xHCI без `USB\ROOT_HUB30` |
-| **DSN / Serial** | `DSN-001`..`DSN-003` | Отсутствующий DSN на сетевой карте; нулевой/шаблонный `0x0000...` / `0xDEADBEEF...`; дубликат DSN на двух разных PCIe-устройствах в системе |
-| **PCIe Link / BAR / IRQ** | `LNK-001`..`LNK-004`, `BAR-001`..`BAR-004`, `BAR-MISMATCH`, `IRQ-001`..`IRQ-002` | Деградация скорости/ширины; NVMe-донор на `x1 Gen1/Gen2`; `MPS` выше лимита Root Port; пустые или гигантские (>= 16 MB не на GPU) BAR; расхождение `BarTypes` и `ALLOC_LOG_CONF`; `INTx`-only на современном доноре; NVMe без MSI-X |
-| **Power / Caps / Timeline** | `PWR-001`, `CFG-001`..`CFG-003`, `TIME-001` | Нет поддержки `D3hot`; `PCIe Cap v1` на `>= Gen2`; отсутствие `AER`; туннель `USB4/Thunderbolt`; `FirstInstallDate` свежее установки Windows на скомпрометированном узле |
-| **4KB Config Dump** | `BIN-FPGA`, `BIN-SUBSYSFPGA`, `BIN-SUBSYS0`, `BIN-CAPLOOP`, `BIN-CAPPTR`, `BIN-EXTLOOP`, `BIN-EXTPTR`, `BIN-MSIXBAR`, `BIN-DSN0`, `BIN-XILVSEC`, `BIN-AERERR` | Битые указатели capability, зацикленные цепочки, `MSI-X Table BIR` в пустой/IO BAR, нулевой DSN, зашитый `Xilinx VSEC (0x000B ID=0x0001)` под чужим VID, ненулевые ошибки в `AER Status` |
-| **USB / JTAG / OS** | `USB-LIVE`, `USB-HIST`, `USB-DRV`, `PNP-GHOST`, `SYS-*`, `IOM-*` | Подключённые или оставшиеся в PnP `FT600/FT601`, `FT2232H`, `Xilinx Platform Cable`, `Digilent`, `FX3`, `CH347`; службы `FTD3XX`/`xusb22`/`CYUSB3`; `TestSigning`/`KDBG`/отключённый `SecureBoot`/`DMAR`/`IVRS` |
+| **Active Probes (User-Mode)** | `PROBE-NVME`, `PROBE-NDIS`, `PROBE-WLAN`, `PROBE-XHCI`, `PROBE-DXGI`, `WHEA-17` | Реальный отклик `NVMe Identify` (`VID/MN/SN/FW`), `OID_802_3_PERMANENT_ADDRESS` и `HardwareStatus` NDIS, инициализация радио WLAN, число портов Root Hub xHCI, регистрация GPU в DXGI и аппаратные PCIe-ошибки `WHEA-Logger ID 17` |
+| **Ring-0 Kernel (`--ring0`)** | `RING0-HIDDEN`, `RING0-LAT`, `RING0-BARFF`, `RING0-BAR00`, `RING0-DEVSTA`, `RING0-IOMMU-OFF` | Скрытые от PnP BDF в ECAM; всплески `__rdtsc()` при чтении `0x000..0xFFF`; мёртвый BAR0 (`0xFF` / `0x00`); биты `URD/FED/NFED/CED` в `DevSta`; реальные биты включения IOMMU в MMIO |
+| **Silicon / Driver / PnP** | `ID-001`..`007`, `DRV-001`..`003`, `DRV-INF`, `DRV-SIG`, `PNP-XHCI`, `TIME-001` | Голые FPGA ID (`10EE`/`1172`/`1204`/`0666`), частичный спуф `Subsys`, `Code 10/28/43/52`, ручная подмена INF (`MatchingDeviceId`), `WinVerifyTrust` + `CryptCATAdmin` подпись `.sys`, `FirstInstallDate` |
+| **PCIe Link / BAR / DSN / IRQ** | `DSN-001`..`003`, `LNK-001`..`004`, `BAR-001`..`004`, `BAR-MISMATCH`, `IRQ-001`..`002`, `PWR-001`, `CFG-001`..`003` | Коллизии/нули DSN, деградация линка и NVMe на `x1 Gen2`, `MPS > Parent`, `BarTypes` vs `ALLOC_LOG_CONF`, `INTx`-only, отсутствие `D3hot` |
+| **4KB Dump / Diff / USB** | `BIN-*`, `USB-LIVE`, `USB-HIST`, `USB-DRV`, `PNP-GHOST`, `SYS-*`, `IOM-*` | Циклы и вылеты указателей `CapList`/`ExtCap`, `MSI-X BIR`, скрытый `Xilinx VSEC (0x000B)`, порегистровый `--diff`, `FT601`/`FT2232`/`Xilinx JTAG`/`FX3`/`CH347` |
 
 ---
 
 ## Сборка (Windows x64)
 
-Требуется Visual Studio (2019 / 2022 / 18) с C++ и Windows SDK (`CMake` и `Ninja` подтягиваются из установки VS автоматически):
+- Для сборки только User-Mode части достаточно Visual Studio (2019 / 2022 / 18) + Windows SDK.
+- При наличии WDK (`10.0.26100.0`) скрипт автоматически собирает `driver\dma_audit_drv.c` -> `build\dma_audit_drv.sys`, подписывает dev-сертификатом и вшивает в `build\dma_audit.exe`:
 
 ```bat
 cmd /c build.bat
 ```
 
-Скрипт собирает `build\dma_audit.exe` и прогоняет юнит-тесты `ctest` (`build\dma_audit_tests.exe`).
-
 ---
 
-## Запуск и режимы
-
-### Интерактивный TUI
+## Запуск и флаги
 
 ```powershell
+# Интерактивный TUI (вкладки 1..5, фильтр F, live-мониторинг W, экспорт JSON E)
 .\build\dma_audit.exe
-```
 
-Навигация:
-- `1`..`5` или `Tab` — вкладки: `PCIe Devices` / `DFS Topology` / `System & SMBIOS` / `USB/Ghosts` / `4KB Hex & Diff`
-- `↑` / `↓`, `PgUp` / `PgDn` — выбор устройства и скролл
-- `F` — фильтр списка: `ENDPOINTS` → `FLAGGED` → `ALL`
-- `W` — включить/выключить live-мониторинг hotplug каждые 2 сек
-- `R` — пересканировать систему
-- `E` — сохранить отчёт в `dma_audit_report.json`
-- `Q` / `Esc` — выход
-
-### CLI-режимы
-
-```powershell
-# Показать только подозрительные устройства (Score >= 20 или ProblemCode != 0) + глобальные находки
+# Активный User-Mode скан проблемных устройств
 .\build\dma_audit.exe --scan
 
-# Полный дамп всех PCIe-устройств на шине
-.\build\dma_audit.exe --all
+# Включить Ring-0 пробы через встроенный dma_audit_drv.sys (на стенде с testsigning/подписью)
+.\build\dma_audit.exe --ring0 --scan
+.\build\dma_audit.exe --ring0 --device 04:00.0
 
-# Детальный разбор одного устройства по BDF или VID:DID
-.\build\dma_audit.exe --device 04:00.0
-.\build\dma_audit.exe --device 10EE:0666
+# Детальный разбор устройства (показывает активный IOCTL-ответ, время в мс, DSN, BAR, тайминги)
+.\build\dma_audit.exe --device 01:00.0
 
-# Аудит дампа Config Space (raw .bin, текст lspci -xxxx, 32-bit hex из RWEverything/PCILeech)
+# Извлечь встроенный .sys драйвер на диск (для инспекции или переподписи)
+.\build\dma_audit.exe --extract-driver .\dma_audit_drv.sys
+
+# Аудит дампа Config Space (raw .bin / lspci -xxxx / RWEverything hex) и сравнение с донором
 .\build\dma_audit.exe --cfg card_4k.bin
-.\build\dma_audit.exe --cfg lspci_dump.txt
-
-# Автопривязка дампов из папки к живым BDF (ищутся <BB>_<DD>_<F>.bin/.txt/.cfg/.hex)
 .\build\dma_audit.exe --cfg-dir .\dumps --scan
-
-# Порегистровое и побайтовое сравнение прошивки карты с дампом реального донора
 .\build\dma_audit.exe --diff donor_real.bin my_card.bin
 
-# Мониторинг hotplug PCIe/USB в консоль + экспорт в JSON
+# Мониторинг hotplug + экспорт JSON
 .\build\dma_audit.exe --watch --scan
 .\build\dma_audit.exe --json report.json --no-color
 ```
 
-### Как быстро снять дамп для `--cfg` / `--diff`
-
-- **Из Linux / LiveUSB** (полные 4096 байт):
-  ```bash
-  sudo lspci -xxxx -s 03:00.0 > 03_00_0.txt
-  ```
-- **Из Windows**: через `RWEverything` (PCI → сохранить 256B/4KB в `.bin` или hex-текст) либо через `pcileech`.
-- Программа сама определяет формат входного файла (`raw-bin` или `hex-text` побайтно / LE-dword).
-
 ## Лицензия
 
 [MIT](LICENSE)
-

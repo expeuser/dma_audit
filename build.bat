@@ -2,7 +2,7 @@
 setlocal
 
 where cl >nul 2>&1
-if %errorlevel%==0 goto :do_build
+if %errorlevel%==0 goto :build_drv
 
 set "VCVARS="
 if exist "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" (
@@ -24,6 +24,11 @@ if not defined VCVARS (
     exit /b 1
 )
 call "%VCVARS%" >nul 2>&1
+
+:build_drv
+if not exist "%~dp0build" mkdir "%~dp0build"
+call "%~dp0driver\build_driver.bat" "%~dp0build"
+if errorlevel 1 exit /b 1
 
 :do_build
 where ninja >nul 2>&1
